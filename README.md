@@ -1,20 +1,22 @@
-# LegalEase — Assistants API Server (Streaming SSE) + Web
+# LegalEase: Responses API server (streaming SSE) + web
 
 This project provides:
-- A minimal Node.js API that proxies the OpenAI Assistants API and streams responses via Server‑Sent Events (SSE) with optional file uploads.
-- A Vite + React web app that renders a polished “assessment report” view from streamed markdown (with references, TOC, attachments, PDF export).
+- A minimal Node.js API that calls the OpenAI Responses API and streams answers via Server-Sent Events (SSE), with optional file uploads and a knowledge base searched through file search.
+- A Vite + React web app that renders a polished "assessment report" view from streamed markdown (with references, TOC, attachments, PDF export).
 
 Jurisdiction note: Queensland, Australia (QLD) context is assumed in prompts and presentation.
 
 ---
 
 ## Quick start
+
 1) API server
    - `cd server`
    - `cp .env.example .env`
    - Set your environment variables in `.env`:
      - `OPENAI_API_KEY=sk-...`
-     - `ASSISTANT_ID=asst-...` (see the Assistant setup below)
+     - `VECTOR_STORE_ID=vs_...` (optional, the knowledge base; see below)
+     - `MODEL=gpt-5-mini` (optional)
      - `PORT=3001` (optional)
    - `npm i`
    - `npm run dev`
@@ -23,51 +25,33 @@ Jurisdiction note: Queensland, Australia (QLD) context is assumed in prompts and
    - `cd web`
    - `npm i`
    - `npm run dev`
-   - By default the web app expects the API at `http://localhost:3001`. Override with `VITE_API_BASE_URL` if needed.
+   - In development the web app expects the API at `http://localhost:3001`. Override with `VITE_API_BASE_URL` if needed.
 
 ---
 
 ## API endpoints (server)
+
 - `POST /api/chat/stream`
-  - JSON: `{ "message": "Hello", "threadId": "optional" }`
+  - JSON: `{ "message": "Hello", "threadId": "optional conversation ID" }`
   - Multipart: `files[]` plus `message` and optional `threadId`
   - Streams SSE events:
-    - `event: chunk` → `{ "text": "..." }`
-    - `event: done`  → `{ "message_id": "...", "thread_id": "..." }`
-    - `event: error` → `{ "error": "..." }`
+    - `event: chunk` with `{ "text": "..." }`
+    - `event: done` with `{ "message_id": "...", "thread_id": "conv_..." }`
+    - `event: error` with `{ "error": "..." }`
+- `GET /api/threads/:threadId/messages` returns the conversation's messages, normalized
+- `GET /api/files/:fileId` proxies a download of a file uploaded through the app
+- `GET /health` returns `{ ok: true }`
 
-- `GET /api/threads/:threadId/messages` → normalized message history
-- `GET /api/files/:fileId` → proxy download/preview for OpenAI Files
-- `GET /health` → `{ ok: true }`
-
-Output format guidance (for the Assistant): keep three sections in the response: numbered concerns, a concise summary, and a Legal‑Score JSON object at the end inside a fenced code block.
+The instructions the model follows, including the output format (numbered concerns, a concise summary, references and a Legal-Score JSON block), are in `server/instructions.md`.
 
 ---
 
-## Setting up your OpenAI Assistant (with vector stores)
+## The knowledge base (a vector store)
 
-You can configure this entirely in the OpenAI UI, or via API. The server requires only the Assistant ID.
+LegalEase first ran on the OpenAI Assistants API, which OpenAI shut down on 26 August 2026. Vector stores carried over: if you still have the one the old assistant used, set its ID as `VECTOR_STORE_ID` and the server searches it on every question.
 
-### 1) Create an Assistant
-- Go to the OpenAI platform and create a new Assistant.
-- Choose a model that supports Assistants features and retrieval (`file_search`).
-- Turn on the tool: `File search`.
+To build one from scratch:
 
-Recommended instructions (adapt for your use case):
-- Focus on Queensland, Australia legislation and environmental context.
-- When citing evidence, include direct URLs when available and name the source document.
-- Structure responses as: (1) numbered concerns; (2) summary; (3) fenced JSON Legal‑Score.
-
-### 2) Create or attach a Vector Store
-- In the Assistant configuration, create a Vector Store and attach it to the Assistant (or attach an existing one).
-- Upload source documents into this store (see the curated lists below). PDFs, DOCX, and web archives generally work well.
-- Optionally add metadata to files (e.g., `source=legislation`, `jurisdiction=QLD`, `year=2024`) to improve filtering/grounding.
-
-### 3) Upload documents
-Via UI
-- In the Assistant’s Vector Store, use “Add files” and upload the documents listed below.
-
-Via API (Node example)
 ```js
 import OpenAI from 'openai';
 import fs from 'node:fs';
@@ -75,30 +59,25 @@ import fs from 'node:fs';
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
 // 1) Create a vector store
-const store = await openai.beta.vectorStores.create({ name: 'LegalEase-Knowledge' });
+const store = await openai.vectorStores.create({ name: 'LegalEase-Knowledge' });
 
-// 2) Upload a file and add to the store
+// 2) Upload a file and add it to the store
 const file = await openai.files.create({
   file: fs.createReadStream('legislation/nature-conservation-act.pdf'),
   purpose: 'assistants'
 });
-await openai.beta.vectorStores.files.create(store.id, { file_id: file.id });
+await openai.vectorStores.files.create(store.id, { file_id: file.id });
 
-// 3) Attach the store to your Assistant
-await openai.beta.assistants.update(process.env.ASSISTANT_ID, {
-  tool_resources: { file_search: { vector_store_ids: [store.id] } }
-});
+// 3) Put store.id in the server's .env as VECTOR_STORE_ID
 ```
 
-Optional retrieval configuration
-- You may boost domain‑specific keywords (Acts or dataset names) to steer retrieval.
-- Keep boosts conservative; grounding quality often improves more from good metadata and clean source documents.
+Optionally add metadata to files (e.g., `source=legislation`, `jurisdiction=QLD`, `year=2024`) to improve grounding.
 
 ---
 
 ## Curated knowledge to include in the Vector Store
 
-The Assistant should consult and cite these resources where relevant.
+The model should consult and cite these resources where relevant.
 
 ### Legislation (Queensland)
 - Nature Conservation Act
@@ -150,9 +129,22 @@ curl -N \
 ---
 
 ## Troubleshooting
-- `ASSISTANT_ID` invalid → verify the ID and that your API key can access it.
-- No streamed text → server falls back to fetching the latest assistant message; check Assistant tools/permissions.
-- File previews fail → ensure the server has permission to retrieve the file from OpenAI Files.
+- `Server not configured with OPENAI_API_KEY`: set it in `server/.env`.
+- Answers ignore the knowledge base: check `VECTOR_STORE_ID` and that the files in the store finished processing.
+- The browser cannot reach the server: add the web app's origin to `ALLOWED_ORIGINS`.
+- File previews fail: only files uploaded through the app are served.
+
+---
+
+## Deploying
+
+The web app is on GitHub Pages; the server needs somewhere to run.
+
+1. Deploy `server/` with the `render.yaml` blueprint in this repo (Render, New, Blueprint), or any Node 20 host. Set `OPENAI_API_KEY`, and `VECTOR_STORE_ID` if you have the knowledge base.
+2. In this repo's Settings, Secrets and variables, Actions, Variables, set `API_BASE_URL` to the server's URL.
+3. Re-run the Pages workflow. Until then the page builds as a demo that says it is not connected.
+
+The server only accepts browser requests from the origins in `ALLOWED_ORIGINS` and limits how many questions one address can ask, since every answer is billed to the API key.
 
 ---
 
