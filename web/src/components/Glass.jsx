@@ -2,7 +2,7 @@ import { forwardRef, useMemo, useState, useCallback } from "react";
 import { motion } from "framer-motion";
 
 const Glass = forwardRef(function Glass({ children, className = "", as: Tag = 'div', ...rest }, ref) {
-  const MotionTag = useMemo(() => motion(Tag), [Tag]);
+  const MotionTag = useMemo(() => motion.create(Tag), [Tag]);
   const [tilt, setTilt] = useState({ x: 0, y: 0 });
 
   const onMove = useCallback((e) => {
