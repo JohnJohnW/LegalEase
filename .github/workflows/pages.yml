@@ -32,6 +32,11 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install and build web
         working-directory: web
+        env:
+          # The analysis server's URL, from Settings > Secrets and variables >
+          # Actions > Variables. Without it the page builds as a demo that says
+          # it is not connected.
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL }}
         run: |
           npm ci
           npm run build

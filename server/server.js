@@ -1,23 +1,55 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import OpenAI from 'openai';
+import OpenAI, { toFile } from 'openai';
 import multer from 'multer';
 import fs from 'node:fs';
-import { toFile } from 'openai/uploads';
 
-const app = express();
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
+// OpenAI shut the Assistants API down on 26 August 2026, so this talks to the
+// Responses API instead. A conversation stands in for the old thread, and the
+// instructions that used to live on the assistant are in instructions.md.
 
-const upload = multer({ dest: 'uploads/' });
+const PORT = Number(process.env.PORT || 3001);
+const MODEL = process.env.MODEL || 'gpt-5-mini';
+// The knowledge base (Queensland legislation and TERN resources) as a vector
+// store. Optional: without it the model answers from what it already knows.
+const VECTOR_STORE_ID = process.env.VECTOR_STORE_ID || '';
+const INSTRUCTIONS = fs.readFileSync(new URL('./instructions.md', import.meta.url), 'utf8');
+const TIMEOUT_MS = Number(process.env.STREAM_TIMEOUT_MS || 120000);
+// Browsers on any other site are turned away, so the API key behind this
+// server is only spent by the LegalEase web app.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173,https://johnjohnw.github.io')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-const PORT = Number(process.env.PORT || 3001);
-const ASSISTANT_ID = process.env.ASSISTANT_ID;
+if (!process.env.OPENAI_API_KEY) console.warn('OPENAI_API_KEY is missing from .env');
 
-if (!process.env.OPENAI_API_KEY) console.warn("⚠️ OPENAI_API_KEY missing in .env");
-if (!ASSISTANT_ID) console.warn("⚠️ ASSISTANT_ID missing in .env");
+const app = express();
+// Hosts like Render sit one proxy in front, so the visitor's address is the
+// one that proxy reports
+app.set('trust proxy', 1);
+app.use(cors({ origin: ALLOWED_ORIGINS }));
+app.use(express.json({ limit: '1mb' }));
+
+const upload = multer({ dest: 'uploads/', limits: { fileSize: 20 * 1024 * 1024, files: 5 } });
+
+// A conversation ID is passed straight on to OpenAI, so only accept the shape
+// one has.
+const CONVERSATION_ID = /^conv_[A-Za-z0-9_-]+$/;
+
+// ---- A small per-address limit on analyses, since each one costs money
+const WINDOW_MS = 10 * 60 * 1000;
+const MAX_PER_WINDOW = Number(process.env.MAX_ANALYSES_PER_10_MIN || 20);
+const seen = new Map();
+function overLimit(ip) {
+  const now = Date.now();
+  const recent = (seen.get(ip) || []).filter((t) => now - t < WINDOW_MS);
+  recent.push(now);
+  seen.set(ip, recent);
+  return recent.length > MAX_PER_WINDOW;
+}
 
 // ---- SSE helper
 function sseSend(res, event, data) {
@@ -26,230 +58,145 @@ function sseSend(res, event, data) {
 }
 
 // ---- Chat streaming endpoint (supports JSON and multipart with files[])
-app.post('/api/chat/stream', upload.array('files'), async (req, res) => {
+app.post('/api/chat/stream', upload.array('files', 5), async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  // Support JSON and multipart/form-data
+  const files = Array.isArray(req.files) ? req.files : [];
+  const removeUploads = () => { for (const f of files) fs.unlink(f.path, () => {}); };
+
   const rawMessage = req.body?.message;
   const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
-  const { threadId } = req.body ?? {};
-  const files = Array.isArray(req.files) ? req.files : [];
+  const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId : '';
 
   // Allow: text-only OR file-only. Block only if both are empty
   if (!message && files.length === 0) {
+    removeUploads();
     sseSend(res, 'error', { error: 'Provide a message or at least one file.' });
     return res.end();
   }
-  if (!ASSISTANT_ID) {
-    sseSend(res, 'error', { error: 'Server not configured with ASSISTANT_ID' });
-    return res.end();
-  }
   if (!process.env.OPENAI_API_KEY) {
+    removeUploads();
     sseSend(res, 'error', { error: 'Server not configured with OPENAI_API_KEY' });
     return res.end();
   }
+  if (overLimit(req.ip)) {
+    removeUploads();
+    sseSend(res, 'error', { error: 'Too many analyses from this address. Try again in a few minutes.' });
+    return res.end();
+  }
+
+  const abort = new AbortController();
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; abort.abort(); }, TIMEOUT_MS);
+  // Stop paying for the answer if the visitor goes away mid-stream
+  res.on('close', () => { if (!res.writableEnded) abort.abort(); });
 
   try {
-    // Validate assistant id quickly to fail fast if invalid
-    try {
-      await openai.beta.assistants.retrieve(ASSISTANT_ID);
-    } catch (e) {
-      sseSend(res, 'error', { error: 'Invalid ASSISTANT_ID or not accessible with this API key.' });
-      return res.end();
+    const conversation = CONVERSATION_ID.test(threadId)
+      ? threadId
+      : (await openai.conversations.create()).id;
+
+    // Uploaded files go to the model with the message itself: images as
+    // images, anything else as a file it reads directly.
+    const content = [{ type: 'input_text', text: message || 'Please analyze the attached file(s) and provide legal insights.' }];
+    for (const f of files) {
+      const file = await toFile(fs.createReadStream(f.path), f.originalname || 'upload');
+      const uploaded = await openai.files.create({ file, purpose: 'user_data' });
+      content.push(
+        f.mimetype?.startsWith('image/')
+          ? { type: 'input_image', file_id: uploaded.id, detail: 'auto' }
+          : { type: 'input_file', file_id: uploaded.id }
+      );
     }
-    const thread = threadId ? { id: threadId } : await openai.beta.threads.create({ messages: [] });
+    removeUploads();
 
-    // If files were uploaded, send them to OpenAI and prepare attachments
-    let attachments = undefined;
-    if (files.length > 0) {
-      const uploaded = await Promise.all(files.map(async (f) => {
-        const stream = fs.createReadStream(f.path);
-        try {
-          // Preserve original filename so the extension is known to the Assistants retrieval system
-          const fileWithName = await toFile(stream, f.originalname || 'upload.txt');
-          const up = await openai.files.create({ file: fileWithName, purpose: 'assistants' });
-          return { fileId: up.id };
-        } finally {
-          stream.close?.();
-        }
-      }));
-      attachments = uploaded.map(u => ({ file_id: u.fileId, tools: [{ type: 'file_search' }] }));
-      // Cleanup temp files
-      for (const f of files) fs.unlink(f.path, () => {});
-    }
+    const stream = await openai.responses.create(
+      {
+        model: MODEL,
+        instructions: INSTRUCTIONS,
+        conversation,
+        input: [{ role: 'user', content }],
+        tools: VECTOR_STORE_ID ? [{ type: 'file_search', vector_store_ids: [VECTOR_STORE_ID] }] : undefined,
+        stream: true,
+      },
+      { signal: abort.signal }
+    );
 
-    const contentToSend = message || 'Please analyze the attached file(s) and provide legal insights.';
-
-    await openai.beta.threads.messages.create(thread.id, {
-      role: 'user',
-      content: contentToSend,
-      attachments
-    });
-
-    const stream = await openai.beta.threads.runs.stream(thread.id, { assistant_id: ASSISTANT_ID });
-
-    let didEnd = false;
-    let sentAnyText = false;
-    const endIfNeeded = (payload = {}) => {
-      if (didEnd) return;
-      didEnd = true;
-      const data = { thread_id: thread.id, ...payload };
-      sseSend(res, 'done', data);
-      res.end();
-    };
-
-    const sendChunk = (delta) => {
-      const chunk = delta?.value ?? '';
-      if (chunk) { sentAnyText = true; sseSend(res, 'chunk', { text: chunk }); }
-    };
-
-    const timeoutMs = Number(process.env.STREAM_TIMEOUT_MS || 120000);
-    const timeout = setTimeout(() => {
-      sseSend(res, 'error', { error: 'Stream timeout' });
-      try { stream.abort?.(); } catch {}
-      endIfNeeded();
-    }, timeoutMs);
-
-    const sendMessageText = (msg) => {
-      if (!msg) return;
-      try {
-        const parts = msg.content || [];
-        for (const part of parts) {
-          if (part.type === 'text' && part.text?.value) {
-            sentAnyText = true;
-            sseSend(res, 'chunk', { text: part.text.value });
-          }
-        }
-      } catch {}
-    };
-
-    stream
-      // Forward raw events as debug if requested
-      .on('event', (evt) => { if (process.env.DEBUG_SSE) { sseSend(res, 'debug', evt); } })
-      // Text deltas (support both legacy and new event names)
-      .on('textDelta', sendChunk)
-      .on('text.delta', sendChunk)
-      // Message completed (support both legacy and new event names)
-      .on('messageCompleted', (msg) => { clearTimeout(timeout); sendMessageText(msg); endIfNeeded({ message_id: msg?.id }); })
-      .on('message.completed', (msg) => { clearTimeout(timeout); sendMessageText(msg); endIfNeeded({ message_id: msg?.id }); })
-      // Run lifecycle notifications (we finalize after finalRun below)
-      .on('runCompleted', () => { clearTimeout(timeout); })
-      .on('run.completed', () => { clearTimeout(timeout); })
-      .on('end', () => { clearTimeout(timeout); })
-      .on('runRequiresAction', () => {
-        clearTimeout(timeout);
-        sseSend(res, 'error', { error: 'Assistant requires action which is not implemented on server.' });
-        endIfNeeded();
-      })
-      .on('run.requires_action', () => {
-        clearTimeout(timeout);
-        sseSend(res, 'error', { error: 'Assistant requires action which is not implemented on server.' });
-        endIfNeeded();
-      })
-      .on('error', (err) => {
-        clearTimeout(timeout);
-        sseSend(res, 'error', { error: err?.message || String(err) });
-        endIfNeeded();
-      });
-
-    const finalRun = await stream.finalRun();
-    if (finalRun && finalRun.status && finalRun.status !== 'completed') {
-      const status = finalRun.status;
-      const errMsg = finalRun.last_error?.message || finalRun.incomplete_details?.reason || 'Run did not complete';
-      sseSend(res, 'error', { error: `Run status: ${status}. ${errMsg}` });
-      endIfNeeded();
-      return;
-    }
-    // Fallback: if no text was streamed, fetch the latest assistant message text
-    if (!didEnd) {
-      if (!sentAnyText) {
-        try {
-          const list = await openai.beta.threads.messages.list(thread.id, { order: 'desc', limit: 5 });
-          const firstAssistant = (list.data || []).find(m => m.role === 'assistant');
-          if (firstAssistant) {
-            for (const c of firstAssistant.content || []) {
-              if (c.type === 'text' && c.text?.value) {
-                sseSend(res, 'chunk', { text: c.text.value });
-                break;
-              }
-            }
-          } else {
-            sseSend(res, 'error', { error: 'No assistant output was produced for this run. Check assistant configuration (model/instructions/tools) and permissions.' });
-          }
-        } catch (e) {
-          // ignore fallback errors, we'll still end the stream
-        }
+    let responseId = '';
+    for await (const event of stream) {
+      if (event.type === 'response.output_text.delta') {
+        sseSend(res, 'chunk', { text: event.delta });
+      } else if (event.type === 'response.completed') {
+        responseId = event.response.id;
+      } else if (event.type === 'response.failed') {
+        throw new Error(event.response.error?.message || 'The model could not complete this analysis.');
+      } else if (event.type === 'response.incomplete') {
+        throw new Error(`The analysis stopped early (${event.response.incomplete_details?.reason || 'incomplete'}).`);
+      } else if (event.type === 'error') {
+        throw new Error(event.message || 'Stream error');
       }
-      endIfNeeded();
     }
+    sseSend(res, 'done', { thread_id: conversation, message_id: responseId });
   } catch (err) {
-    sseSend(res, 'error', { error: err?.message || String(err) });
+    removeUploads();
+    sseSend(res, 'error', { error: timedOut ? 'Stream timeout' : err?.message || String(err) });
+  } finally {
+    clearTimeout(timeout);
     res.end();
   }
 });
 
-// ---- Normalize message content into a UI-friendly shape
-function normalizeMessage(m) {
+// ---- Normalize a conversation item into the shape the web app renders
+function normalizeMessage(item) {
   const parts = [];
-  for (const c of m.content || []) {
-    if (c.type === 'text') {
-      parts.push({ type: 'text', text: c.text?.value || '' });
-    } else if (c.type === 'image_file') {
-      parts.push({ type: 'image', file_id: c.image_file?.file_id });
-    } else if (c.type === 'file_path') {
-      parts.push({
-        type: 'file',
-        file_id: c.file_path?.file_id,
-        filename: c.file_path?.filename || 'download'
-      });
-    } else {
-      // Fallback for other content types
-      parts.push({ type: c.type, raw: c });
+  for (const c of item.content || []) {
+    if (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text') {
+      parts.push({ type: 'text', text: c.text || '' });
+    } else if (c.type === 'input_image') {
+      parts.push({ type: 'image', file_id: c.file_id });
+    } else if (c.type === 'input_file') {
+      parts.push({ type: 'file', file_id: c.file_id, filename: c.filename || 'attachment' });
     }
   }
   return {
-    id: m.id,
-    role: m.role,
-    created_at: m.created_at || Math.floor(Date.now() / 1000),
-    parts
+    id: item.id,
+    role: item.role,
+    created_at: item.created_at || Math.floor(Date.now() / 1000),
+    parts,
   };
 }
 
-// ---- Fetch normalized thread messages (ASC order)
+// ---- Fetch the conversation's messages, oldest first
 app.get('/api/threads/:threadId/messages', async (req, res) => {
+  const { threadId } = req.params;
+  if (!CONVERSATION_ID.test(threadId)) return res.status(400).json({ error: 'Not a conversation ID' });
   try {
-    const { threadId } = req.params;
-    const list = await openai.beta.threads.messages.list(threadId, {
-      order: 'asc',
-      limit: 100
-    });
-    const messages = (list.data || []).map(normalizeMessage);
+    const page = await openai.conversations.items.list(threadId, { order: 'asc', limit: 100 });
+    const messages = (page.data || [])
+      .filter((item) => item.type === 'message' && (item.role === 'user' || item.role === 'assistant'))
+      .map(normalizeMessage);
     res.json({ messages });
   } catch (err) {
     res.status(500).json({ error: err?.message || String(err) });
   }
 });
 
-// ---- Proxy file download (images/attachments)
+// ---- Proxy a download of a file someone uploaded through the app. Only those:
+// anything else in the OpenAI account, like the knowledge base, stays private.
 app.get('/api/files/:fileId', async (req, res) => {
+  const { fileId } = req.params;
+  if (!/^file-[A-Za-z0-9]+$/.test(fileId)) return res.status(400).json({ error: 'Not a file ID' });
   try {
-    const { fileId } = req.params;
     const file = await openai.files.retrieve(fileId);
-    // Stream file content
+    if (file.purpose !== 'user_data') return res.status(404).json({ error: 'Not found' });
     const content = await openai.files.content(fileId);
-    const filename = file?.filename || `${fileId}`;
+    const filename = (file.filename || fileId).replace(/["\r\n]/g, '');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Type', 'application/octet-stream');
-    // content is a web Response
-    if (content?.body?.pipe) {
-      content.body.pipe(res);
-    } else {
-      const buf = Buffer.from(await content.arrayBuffer());
-      res.end(buf);
-    }
+    res.end(Buffer.from(await content.arrayBuffer()));
   } catch (err) {
     res.status(500).json({ error: err?.message || String(err) });
   }
@@ -258,5 +205,5 @@ app.get('/api/files/:fileId', async (req, res) => {
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
 app.listen(PORT, () => {
-  console.log(`🟢 API listening on http://localhost:${PORT}`);
+  console.log(`API listening on http://localhost:${PORT} (model ${MODEL})`);
 });
